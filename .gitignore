@@ -1,0 +1,9 @@
+﻿
+# FTL simulator build and run outputs
+MP_Project
+MP_Project.exe
+*.o
+nand_storage.txt
+result.txt
+wear-leveling.txt
+erase_count.txt

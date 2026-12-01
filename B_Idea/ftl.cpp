@@ -1,0 +1,225 @@
+#include "ftl.h"
+#include "address_translation.h"
+#include "garbage_collection.h"
+
+#include <algorithm>
+#include <cmath>
+
+#ifndef IDEA_POLICY
+#define IDEA_POLICY 2
+#endif
+#ifndef IDEA_WARMUP_WRITES
+#define IDEA_WARMUP_WRITES 4360
+#endif
+
+namespace {
+
+constexpr int policy = IDEA_POLICY;
+static_assert(policy >= 0 && policy <= 3, "IDEA_POLICY must be 0, 1, 2, or 3");
+static_assert(IDEA_WARMUP_WRITES >= 0, "Warm-up size cannot be negative");
+
+// Fixed reservoir and ridge readout fitted on the training prefix.
+constexpr unsigned esn_size = 16;
+
+constexpr unsigned prediction_horizon = 128;
+
+constexpr unsigned age_limit = 256;
+
+constexpr double heat_decay = 0.98922801319397546;
+
+constexpr double esn_leak = 0.34999999999999998;
+
+constexpr double esn_recurrent[esn_size][esn_size] = {
+    { 0.24775463947630907, -0.03458790959088185, 0.2236208354329646, 0.18818948289456705, -0.032784602185256417, -0.02385091992220055, 0.0081601711831303676, -0.19777208170586763, -0.22070254037494821, 0.0051163544619959502, 0.064004153643647116, -0.26578590162985322, -0.26468509218295594, -0.17460628751359616, 0.024425782737724364, -0.13580152180793686 },
+    { 0.12964033901106664, 0.066119671940336064, 0.12163617328486384, -0.12205549041307413, -0.18082226492350348, 0.16594132220996508, -0.1218245214552925, 0.005880663167376776, -0.031550835580643095, -0.26710104576951221, 0.12311304337857393, -0.12595362490903717, -0.030868935111435784, -0.27251580515296436, 0.23623807860790583, 0.20680926878843725 },
+    { -0.2349265574835753, -0.036544140690906238, 0.047402089551992987, -0.25489245740917177, -0.14552433238822277, -0.13202379910303544, 0.16905875529644124, 0.22058199923204233, 0.034197865108158185, 0.21534796170880396, -0.082518845693871953, -0.11245484812268607, -0.27128041452227819, 0.021353039190215875, -0.17298562483600527, -0.066973027141475391 },
+    { -0.071213875342985261, -0.05692079669396715, 0.017572319838410618, 0.0027122401726063158, -0.20097264574749402, -0.10126629689111442, -0.22543168523359544, 0.17202850388593594, -0.16294642226097775, -0.19718076143843383, 0.1332218723270113, 0.14195768815107954, 0.014077306518440587, -0.04818655317356537, 0.21323895587088473, -0.021641822502795824 },
+    { 0.065868824004235244, 0.12478800392239039, -0.21913658467524669, 0.2032772553653755, 0.15373463338429683, -0.16306554222673805, -0.20845751538222346, 0.036495468974567472, -0.08243946407884141, -0.10736891576064804, 0.19364834131112707, 0.03260094224653097, 0.083008697261011524, -0.033242929069252566, -0.268441079286317, -0.12921573174841067 },
+    { -0.097846400377556875, 0.19514691566449946, 0.2394398310514175, -0.14255962273568426, 0.20104651080405805, 0.13811471233261258, -0.20895992750737483, 0.11060191962870169, -0.1211263182915871, -0.2662496162562939, 0.022605261363892033, 0.18961610623808364, -0.23713136818205932, -0.06108702967804415, -0.17463415927063833, 0.25362144734051495 },
+    { 0.26027131844434032, 0.024602033267623329, -0.1348960056516196, -0.13058873593849749, 0.071823386188283711, -0.14526462117304115, 0.032689837672563241, -0.00041364108222684216, -0.25888583866504333, 0.26576514770095649, 0.14157531267199189, -0.21469787381243208, 0.17911873468650172, -0.041501031492368202, -0.21677489033256175, -0.24271872226725857 },
+    { 0.067717559187823836, -0.1444813590916367, -0.0228884971089389, 0.017196278251639267, -0.060805628344708339, 0.14440990957114153, 0.04553366587617446, -0.13087377967350408, 0.24513069285984646, 0.096355688993123148, 0.25867150007885076, 0.1514960589198853, -0.066010341020035071, -0.047441098476217983, 0.096161326924868243, -0.14151048402472269 },
+    { -9.8239402462622588e-05, 0.16727973541606669, -0.088659923802426557, -0.16449452073499768, -0.24149593156066082, 0.16741106752943433, 0.036191003429143442, 0.21696369442976265, -0.099481430047688349, -0.23082672697029918, 0.16567950356041919, -0.086069157288966608, 0.20895290731416227, 0.16868451212246244, 0.14066111270767082, -0.13396163942985348 },
+    { -0.001963339828247047, 0.068229772440125569, -0.016412837683520622, -0.087995861135418491, 0.095693374022997491, -0.15139412221916945, 0.22464187864188606, -0.17706762386869193, -0.16329339782085681, 0.1356808647024644, -0.26981337642054581, 0.25288677737055287, -0.13242327168653398, 0.24224009836105109, 0.17648194751587742, -0.16292602418330721 },
+    { 0.21298299137729965, -0.0082877605889860786, 0.028494215912412968, 0.064071483831175516, 0.27037399964658254, -0.012076608801085579, 0.0012440774609772335, -0.1386828236653008, 0.24804956656023236, 0.26295842304898148, 0.19383431541779667, -0.11356810105636768, -0.14936728043524369, -0.018645544152821433, 0.099278008336255774, -0.26350119314499876 },
+    { 0.077142264001937605, -0.0024239841513778622, 0.2181768429883662, 0.26183289145968863, 0.22052332470181307, 0.26883051701790972, -0.14089209417624471, -0.057033924560574226, -0.21680025840230108, 0.027633654454280121, -0.21824738545186276, 0.14243800900845058, 0.23071345574027644, -0.051496577831571418, -0.25754897767610474, 0.0062522547835746458 },
+    { 0.23956899677585386, 0.06109348174036737, 0.064077608555075216, -0.039831547116735033, -0.17938023955617141, -0.16120309502833144, 0.051152357100688606, -0.018620580409204258, 0.26641782489980381, 0.17872197514489074, 0.1461853643567512, -0.21504708809658815, -0.10423636687467723, -0.138579305830455, -0.2343266453354037, 0.12456234787617627 },
+    { -0.26581392218768768, 0.17316018507740372, -0.067737891345868953, 0.13740090469144423, 0.11637973995620954, 0.06990363810158047, -0.20251411667142724, -0.065233801117567214, -0.21074251787680315, -0.014584666363183407, -0.18761319696023734, -0.18311846221948477, 0.15188462144478007, 0.27256697821269832, 0.20713442476526564, 0.23413927709273386 },
+    { 0.0092704474995379937, -0.0014862607574045953, -0.26338793940428212, -0.082001049167576404, -0.070002348769424128, -0.096343500152822253, -0.15599180841018784, -0.12017663948439959, 0.030059797891883334, -0.13172039269390279, 0.010143583927133612, -0.027973622698667475, 0.17392911173908876, 0.10699283192940226, 0.17902961138489382, 0.026383238834614759 },
+    { 0.16748742536166461, -0.10825094666960321, -0.18936328286439386, -0.24847882504105306, -0.10273203447651968, -0.0094300385257340899, -0.069325700809176105, 0.032934949635171684, -0.20755308387787108, 0.18836414925774822, -0.1202632612419989, -0.23008287768697153, -0.13635145909664595, -0.099246131401866944, 0.074862016957239055, 0.054873244056037898 }
+};
+
+constexpr double esn_input[esn_size][3] = {
+    { -0.26764817062550095, -0.017658539501434922, -0.28676276185131688 },
+    { 0.61983045349123356, -0.093465272876534278, -0.7178492258758713 },
+    { -0.036061389975427183, 0.38611155748015569, 0.56411425990782416 },
+    { -0.31136306297840355, 0.028267801842001283, -0.78891414499257884 },
+    { -0.22952872022209836, -0.082720127885588468, 0.25920537652867415 },
+    { -0.55240528471868844, 0.16268691814520619, 0.66212393923882451 },
+    { -0.62328266925655351, 0.46367387650072711, -0.7548957183630739 },
+    { -0.51100338938870726, 0.036702349583663585, -0.14756707364823396 },
+    { -0.37004341148171566, -0.5279183032875775, -0.75126402087327482 },
+    { -0.78092844515157356, 0.54202912920073376, 0.45522954400411675 },
+    { -0.4671699244825826, 0.42907489522008269, -0.59045779957035016 },
+    { -0.41149834930201373, 0.47543389395446778, 0.66821353661393545 },
+    { -0.1948127134588955, 0.63744984771108903, -0.31961902912033846 },
+    { 0.2105429844609914, 0.6848581773653688, -0.69190388470710718 },
+    { 0.67672975526137336, 0.72745604920449281, 0.098406350394189213 },
+    { 0.71348225584257707, -0.78708893877895303, -0.075897533243309057 }
+};
+
+constexpr double esn_bias[esn_size] = { 0.17001761161645784, 0.22097690740590537, -0.23957817084614913, 0.15080119001083991, -0.13298266630577849, -0.097822383851474626, -0.033045434376368865, 0.17901850748432069, 0.015720674001942381, 0.05973374643865631, -0.075271780289038415, 0.007697315938777427, 0.013141224112319605, 0.079171902412116801, -0.21781082294207649, 0.080185233986447502 };
+
+constexpr double esn_readout[esn_size + 3] = { -5.8666969543132623, 187.65420547719108, 7.3883338998668053, 188.20066084346965, -127.47801450591351, -0.71875996378195472, -97.067244417316914, -39.866936319655551, -1.8418104015685215, 166.58075251787548, 136.5652964526827, 91.13092384840543, -136.79539256831342, -201.88339703311169, -27.084214381424843, -246.68965995785797, 56.780193976124799, 46.265298441898807, -20.505987757925915 };
+
+// A single threshold in expected writes per prediction horizon. Both policies
+// use it before the common hot/cold placement rule.
+struct WriteHistory {
+    double heat = 0;
+    uint age = age_limit;
+    bool seen = false;
+    double reservoir[esn_size] = {};
+};
+
+WriteHistory histories[NUM_OF_LOGICAL_BLOCK];
+unsigned long long completed_writes = 0;
+
+double heat_rate(const WriteHistory& history)
+{
+    return (1.0 - heat_decay) * history.heat;
+}
+
+double age_fraction(const WriteHistory& history)
+{
+    return static_cast<double>(history.age) / age_limit;
+}
+
+double estimate_heat(const WriteHistory& history, int estimator)
+{
+    const double rate = heat_rate(history);
+    if (estimator == 1) {
+        // Convert decayed write frequency to the expected count over H writes.
+        return prediction_horizon * rate;
+    }
+
+    double forecast = esn_readout[0] + esn_readout[1] * rate +
+                      esn_readout[2] * age_fraction(history);
+    for (uint neuron = 0; neuron < esn_size; ++neuron) {
+        forecast += esn_readout[3 + neuron] * history.reservoir[neuron];
+    }
+    return std::min(static_cast<double>(prediction_horizon), std::max(0.0, forecast));
+}
+
+bool has_merge_history(uint lba)
+{
+    // During the same-trace experiment both policies keep A's placement
+    // through the training and validation prefix while their states warm up.
+    return completed_writes >= IDEA_WARMUP_WRITES &&
+           completed_writes >= prediction_horizon && histories[lba].seen;
+}
+
+void observe_host_write(uint address, int sectors)
+{
+    if (policy == 0) {
+        return;
+    }
+
+    constexpr int block_sectors = PAGE_PER_BLOCK * SECTOR_PER_PAGE;
+    bool touched[NUM_OF_LOGICAL_BLOCK] = {};
+    while (sectors > 0) {
+        touched[(address / block_sectors) % MAX_LBA] = true;
+        const int segment = std::min(sectors, block_sectors - static_cast<int>(address % block_sectors));
+        address += segment;
+        sectors -= segment;
+    }
+
+    ++completed_writes;
+    for (uint lba = 0; lba < NUM_OF_LOGICAL_BLOCK; ++lba) {
+        auto& history = histories[lba];
+        const bool hit = touched[lba];
+        history.heat = heat_decay * history.heat + (hit ? 1.0 : 0.0);
+        history.age = hit ? 0 : std::min(history.age + 1, static_cast<uint>(age_limit));
+        history.seen = history.seen || hit;
+
+        if (policy >= 2) {
+            const double input[] = {hit ? 1.0 : 0.0, heat_rate(history), age_fraction(history)};
+            double next[esn_size];
+            for (uint neuron = 0; neuron < esn_size; ++neuron) {
+                double activation = esn_bias[neuron];
+                for (uint old = 0; old < esn_size; ++old) {
+                    activation += esn_recurrent[neuron][old] * history.reservoir[old];
+                }
+                for (uint feature = 0; feature < 3; ++feature) {
+                    activation += esn_input[neuron][feature] * input[feature];
+                }
+                next[neuron] = (1.0 - esn_leak) * history.reservoir[neuron] +
+                               esn_leak * std::tanh(activation);
+            }
+            std::copy_n(next, esn_size, history.reservoir);
+        }
+    }
+}
+
+} // namespace
+
+MergeHeat full_merge_heat(uint lba, double* score)
+{
+    if (policy == 0 || !has_merge_history(lba)) {
+        if (score) {
+            *score = -1.0;
+        }
+        return MergeHeat::Unknown;
+    }
+    const double estimate = estimate_heat(histories[lba], policy);
+    if (score) {
+        *score = estimate;
+    }
+    return estimate >= full_merge_hot_threshold ? MergeHeat::Hot : MergeHeat::Cold;
+}
+
+void FTL_Write(uint LSA, int length, char* data)
+{
+    const uint request_address = LSA;
+    const int request_length = length;
+    constexpr int block_sectors = PAGE_PER_BLOCK * SECTOR_PER_PAGE;
+    while (length > 0) {
+        if (LSA % block_sectors == 0 && length >= block_sectors) {
+            overwrite_block((LSA / block_sectors) % MAX_LBA, data);
+            LSA += block_sectors;
+            length -= block_sectors;
+            data += block_sectors;
+            continue;
+        }
+        const uint offset = LSA % SECTOR_PER_PAGE;
+        const int sectors = std::min(length, SECTOR_PER_PAGE - static_cast<int>(offset));
+        write_page((LSA / SECTOR_PER_PAGE) % MAX_LPA, offset, sectors, data);
+        LSA += sectors;
+        length -= sectors;
+        data += sectors;
+    }
+    // All merges in this request used only preceding, completed requests.
+    observe_host_write(request_address, request_length);
+}
+
+void FTL_Read(uint LSA, int length, char* data)
+{
+    while (length > 0) {
+        const uint offset = LSA % SECTOR_PER_PAGE;
+        const int sectors = std::min(length, SECTOR_PER_PAGE - static_cast<int>(offset));
+        char page[SECTOR_PER_PAGE];
+        read_page((LSA / SECTOR_PER_PAGE) % MAX_LPA, page);
+        memcpy(data, page + offset, sectors);
+        LSA += sectors;
+        length -= sectors;
+        data += sectors;
+    }
+    *data = '\0';
+}
+
+void FTL_Run(uint LSA, uint length, uint r_w, char* data)
+{
+    if (r_w) {
+        FTL_Read(LSA, length, data);
+    } else {
+        FTL_Write(LSA, length, data);
+    }
+}
